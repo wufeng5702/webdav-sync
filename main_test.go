@@ -288,7 +288,7 @@ func TestNextPasswordName(t *testing.T) {
 func TestRunAddCreatesConfig(t *testing.T) {
 	local := filepath.Join(t.TempDir(), "notes")
 	cfg := filepath.Join(t.TempDir(), "sub", "config.json")
-	input := "https://dav.example.com\nalice\n" + local + "\n\n.git, *.tmp\n\n"
+	input := "https://dav.example.com\nalice\n" + local + "\n\n.git, *.tmp\n\n\n"
 	stored := stubInteractive(t, input, "s3cr3t")
 
 	if err := runAdd(cfg); err != nil {
@@ -307,7 +307,7 @@ func TestRunAddCreatesConfig(t *testing.T) {
 	}
 	e := entries[0]
 	if e.URL != "https://dav.example.com" || e.Account != "alice" || e.LocalDir != local ||
-		e.RemoteDir != "notes" || e.Password != "${WEBDAV_PASSWORD}" {
+		e.RemoteDir != "notes" || e.Password != "${WEBDAV_PASSWORD}" || e.DryRun {
 		t.Errorf("unexpected entry: %+v", e)
 	}
 	if len(e.Excludes) != 2 || e.Excludes[0] != ".git" || e.Excludes[1] != "*.tmp" {
@@ -346,7 +346,7 @@ func TestRunAddAppendsAndRejectsDuplicateName(t *testing.T) {
 	if err := os.WriteFile(cfg, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	input := "https://new.example.com\ncarol\nnewdir\n\n\nWEBDAV_PASSWORD\nCUSTOM_PASS\n"
+	input := "https://new.example.com\ncarol\nnewdir\n\n\n\nWEBDAV_PASSWORD\nCUSTOM_PASS\n"
 	stored := stubInteractive(t, input, "pw2")
 	stored["WEBDAV_PASSWORD"] = "pw1"
 
@@ -368,6 +368,23 @@ func TestRunAddAppendsAndRejectsDuplicateName(t *testing.T) {
 	}
 }
 
+func TestRunAddDryRun(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "config.json")
+	input := "https://dav.example.com\nalice\nnotes\n\n\nmaybe\ny\n\n"
+	stubInteractive(t, input, "pw")
+
+	if err := runAdd(cfg); err != nil {
+		t.Fatalf("runAdd: %v", err)
+	}
+	got, err := loadConfig(cfg)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if len(got) != 1 || !got[0].DryRun || got[0].Password != "${WEBDAV_PASSWORD}" {
+		t.Fatalf("expected dryRun=true and default placeholder, got %+v", got)
+	}
+}
+
 func TestRunAddAutoPasswordName(t *testing.T) {
 	cfg := filepath.Join(t.TempDir(), "config.json")
 	initial := []entry{{URL: "https://old.example.com", Account: "bob", Password: "${WEBDAV_PASSWORD}", LocalDir: "old"}}
@@ -378,7 +395,7 @@ func TestRunAddAutoPasswordName(t *testing.T) {
 	if err := os.WriteFile(cfg, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	input := "https://new.example.com\ncarol\nnewdir\n\n\n\n"
+	input := "https://new.example.com\ncarol\nnewdir\n\n\n\n\n"
 	stored := stubInteractive(t, input, "pw2")
 
 	if err := runAdd(cfg); err != nil {
@@ -415,7 +432,7 @@ func TestRunAddSecretFailureKeepsConfig(t *testing.T) {
 	if err := os.WriteFile(cfg, []byte(original), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	stubInteractive(t, "https://dav.example.com\nalice\nnotes\n\n\n\n", "pw")
+	stubInteractive(t, "https://dav.example.com\nalice\nnotes\n\n\n\n\n", "pw")
 	secretStore = func(string, string, []byte) error { return os.ErrPermission }
 
 	if err := runAdd(cfg); err == nil {

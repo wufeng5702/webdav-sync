@@ -321,6 +321,28 @@ func promptRequired(prompt string) (string, error) {
 	}
 }
 
+func promptBool(prompt string, def bool) (bool, error) {
+	choice := "y/N"
+	if def {
+		choice = "Y/n"
+	}
+	for {
+		v, err := promptLine(prompt+" ("+choice+")", "")
+		if err != nil {
+			return false, err
+		}
+		switch strings.ToLower(v) {
+		case "":
+			return def, nil
+		case "y", "yes", "true", "1":
+			return true, nil
+		case "n", "no", "false", "0":
+			return false, nil
+		}
+		fmt.Fprintln(os.Stderr, "enter y or n")
+	}
+}
+
 func parseExcludes(s string) []string {
 	var out []string
 	for _, part := range strings.Split(s, ",") {
@@ -413,6 +435,10 @@ func runAdd(cfg string) error {
 	if err != nil {
 		return err
 	}
+	dryRun, err := promptBool("Dry run", false)
+	if err != nil {
+		return err
+	}
 	name, err := promptPasswordName(used)
 	if err != nil {
 		return err
@@ -434,6 +460,7 @@ func runAdd(cfg string) error {
 		LocalDir:  localDir,
 		RemoteDir: remoteDir,
 		Excludes:  parseExcludes(excludesRaw),
+		DryRun:    dryRun,
 	})
 	if err := writeConfigAtomic(cfg, entries); err != nil {
 		return fmt.Errorf("failed to write config file %s: %v", cfg, err)

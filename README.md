@@ -73,10 +73,10 @@ webdav-sync --add
 
 `--add` prompts interactively for the WebDAV URL, account, local directory,
 remote directory (defaults to the local directory's base name), `excludes`
-(comma-separated, empty by default), a password placeholder name (auto-assigned
-as `WEBDAV_PASSWORD`, `WEBDAV_PASSWORD_2`, ...; customizable, and re-prompted if
-it collides with the config or the secret store), and the password with masked
-input. The password is stored in the platform secret store before the config is
+(comma-separated, empty by default), `dryRun` (`y/N`, default `false`), a
+password placeholder name (auto-assigned as `WEBDAV_PASSWORD`,
+`WEBDAV_PASSWORD_2`, ...; customizable, and re-prompted if it collides with
+the config or the secret store), and the password with masked input. The password is stored in the platform secret store before the config is
 atomically rewritten at the `-config` path; no sync is run. If secret storage
 fails, the command aborts without touching the config.
 
