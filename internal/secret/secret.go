@@ -20,3 +20,15 @@ func Read(baseDir, name string) (string, error) {
 	}
 	return string(plain), nil
 }
+
+// Exists reports whether a password for name is already stored.
+func Exists(baseDir, name string) (bool, error) {
+	_, err := Load(baseDir, name)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}

@@ -47,7 +47,21 @@ type fileState struct {
 	size int64
 }
 
-var envRef = regexp.MustCompile(`^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$`)
+var (
+	envRef          = regexp.MustCompile(`^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$`)
+	passwordNameRef = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+)
+
+// Overridden in tests to simulate interactive input and an isolated secret store.
+var (
+	stdinReader  = bufio.NewReader(os.Stdin)
+	isTerminal   = func() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
+	readPassword = readMasked
+	secretRead   = secret.Read
+	secretLoad   = secret.Load
+	secretStore  = secret.Store
+	secretExists = secret.Exists
+)
 
 // Overridden at build time:
 //
@@ -80,24 +94,75 @@ func loadConfig(file string) ([]entry, error) {
 	data, err := os.ReadFile(file)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("config file not found: %s\nedit the config file, or run webdav-sync --setup to generate a default config and store passwords", file)
+			return nil, fmt.Errorf("config file not found: %s\nedit the config file, or run webdav-sync --setup to generate a default config and store passwords, or run webdav-sync --add", file)
 		}
 		return nil, fmt.Errorf("failed to read config file: %s: %v", file, err)
 	}
+	return parseConfig(file, data, false)
+}
+
+func parseConfig(file string, data []byte, allowEmpty bool) ([]entry, error) {
 	var entries []entry
 	if err := json.Unmarshal(data, &entries); err != nil {
 		return nil, fmt.Errorf("invalid config file: %s: %v\nexpected a JSON array; fix the file and retry", file, err)
 	}
-	if len(entries) == 0 {
+	if !allowEmpty && len(entries) == 0 {
 		return nil, fmt.Errorf("config array is empty: %s\nadd at least one sync entry to the config file", file)
 	}
 	return entries, nil
 }
 
+func readEntriesForAdd(file string) ([]entry, error) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to read config file: %s: %v", file, err)
+	}
+	return parseConfig(file, data, true)
+}
+
+func writeConfigAtomic(file string, entries []entry) (err error) {
+	data, err := json.Marshal(entries, jsontext.WithIndent("  "))
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	dir := filepath.Dir(file)
+	if err = os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer func() {
+		if err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err = f.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err = f.Write(data); err != nil {
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, file)
+}
+
 func resolvePassword(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if m := envRef.FindStringSubmatch(raw); m != nil {
-		return secret.Read(platform.BaseDir(), m[1])
+		return secretRead(platform.BaseDir(), m[1])
 	}
 	if raw == "" {
 		return "", errors.New("password is empty; use ${ENV_NAME} and run webdav-sync --setup, or put a literal password in the config")
@@ -138,7 +203,7 @@ func readMasked(prompt string) (string, error) {
 	}
 	defer term.Restore(fd, oldState)
 
-	reader := bufio.NewReader(os.Stdin)
+	reader := stdinReader
 	var buf []byte
 	printed := 0
 	redraw := func() {
@@ -199,29 +264,181 @@ func runSetup(force bool) error {
 	if len(names) == 0 {
 		return fmt.Errorf("no ${ENV_NAME} password placeholders in config file: %s", cfg)
 	}
-	if !term.IsTerminal(int(os.Stdin.Fd())) {
+	if !isTerminal() {
 		return errors.New("--setup requires an interactive terminal")
 	}
 
 	for _, name := range names {
 		if !force {
-			if _, err := secret.Load(platform.BaseDir(), name); err == nil {
+			if _, err := secretLoad(platform.BaseDir(), name); err == nil {
 				fmt.Fprintf(os.Stderr, "%s: password already stored, skipping (use --force to overwrite)\n", name)
 				continue
 			}
 		}
-		password, err := readMasked(fmt.Sprintf("WebDAV password for %s: ", name))
+		password, err := readPassword(fmt.Sprintf("WebDAV password for %s: ", name))
 		if err != nil {
 			return fmt.Errorf("failed to read password: %v", err)
 		}
 		if password == "" {
 			return fmt.Errorf("%s: password must not be empty", name)
 		}
-		if err := secret.Store(platform.BaseDir(), name, []byte(password)); err != nil {
+		if err := secretStore(platform.BaseDir(), name, []byte(password)); err != nil {
 			return fmt.Errorf("failed to store password %s: %v", name, err)
 		}
 		fmt.Fprintf(os.Stderr, "%s: stored\n", name)
 	}
+	return nil
+}
+
+// promptLine reads one line from stdin; an empty reply returns def.
+func promptLine(prompt, def string) (string, error) {
+	if def != "" {
+		fmt.Fprintf(os.Stderr, "%s [%s]: ", prompt, def)
+	} else {
+		fmt.Fprintf(os.Stderr, "%s: ", prompt)
+	}
+	line, err := stdinReader.ReadString('\n')
+	if err != nil && (err != io.EOF || line == "") {
+		return "", err
+	}
+	v := strings.TrimSpace(line)
+	if v == "" {
+		v = def
+	}
+	return v, nil
+}
+
+func promptRequired(prompt string) (string, error) {
+	for {
+		v, err := promptLine(prompt, "")
+		if err != nil {
+			return "", err
+		}
+		if v != "" {
+			return v, nil
+		}
+		fmt.Fprintln(os.Stderr, "value must not be empty")
+	}
+}
+
+func parseExcludes(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func defaultRemoteDir(localDir string) string {
+	base := filepath.Base(filepath.Clean(os.ExpandEnv(localDir)))
+	if base == "." || base == "/" || base == "\\" {
+		return ""
+	}
+	return base
+}
+
+func nextPasswordName(used map[string]bool) string {
+	for i := 1; ; i++ {
+		name := "WEBDAV_PASSWORD"
+		if i > 1 {
+			name = fmt.Sprintf("WEBDAV_PASSWORD_%d", i)
+		}
+		if !used[name] {
+			return name
+		}
+	}
+}
+
+func promptPasswordName(used map[string]bool) (string, error) {
+	def := nextPasswordName(used)
+	for {
+		name, err := promptLine("Password placeholder name", def)
+		if err != nil {
+			return "", err
+		}
+		if name == "" {
+			name = def
+		}
+		if !passwordNameRef.MatchString(name) {
+			fmt.Fprintln(os.Stderr, "invalid name; use letters, digits and underscore, starting with a letter or underscore")
+			continue
+		}
+		exists, err := secretExists(platform.BaseDir(), name)
+		if err != nil {
+			return "", fmt.Errorf("cannot check password name %s: %v", name, err)
+		}
+		if used[name] || exists {
+			fmt.Fprintf(os.Stderr, "%s: name already in use; enter a different name\n", name)
+			continue
+		}
+		return name, nil
+	}
+}
+
+// runAdd interactively collects one sync entry, stores its password in the
+// platform secret store, and appends the entry to cfg without syncing.
+func runAdd(cfg string) error {
+	if !isTerminal() {
+		return errors.New("--add requires an interactive terminal")
+	}
+	entries, err := readEntriesForAdd(cfg)
+	if err != nil {
+		return err
+	}
+	used := map[string]bool{}
+	for _, name := range collectPlaceholders(entries) {
+		used[name] = true
+	}
+
+	fmt.Fprintln(os.Stderr, "Add a sync entry (press Ctrl+C to cancel).")
+	url, err := promptRequired("WebDAV URL")
+	if err != nil {
+		return err
+	}
+	account, err := promptRequired("Account")
+	if err != nil {
+		return err
+	}
+	localDir, err := promptRequired("Local directory")
+	if err != nil {
+		return err
+	}
+	remoteDir, err := promptLine("Remote directory", defaultRemoteDir(localDir))
+	if err != nil {
+		return err
+	}
+	excludesRaw, err := promptLine("Excludes (comma-separated)", "")
+	if err != nil {
+		return err
+	}
+	name, err := promptPasswordName(used)
+	if err != nil {
+		return err
+	}
+	password, err := readPassword(fmt.Sprintf("WebDAV password for %s: ", name))
+	if err != nil {
+		return fmt.Errorf("failed to read password: %v", err)
+	}
+	if password == "" {
+		return fmt.Errorf("%s: password must not be empty", name)
+	}
+	if err := secretStore(platform.BaseDir(), name, []byte(password)); err != nil {
+		return fmt.Errorf("failed to store password %s: %v", name, err)
+	}
+	entries = append(entries, entry{
+		URL:       url,
+		Account:   account,
+		Password:  "${" + name + "}",
+		LocalDir:  localDir,
+		RemoteDir: remoteDir,
+		Excludes:  parseExcludes(excludesRaw),
+	})
+	if err := writeConfigAtomic(cfg, entries); err != nil {
+		return fmt.Errorf("failed to write config file %s: %v", cfg, err)
+	}
+	fmt.Fprintf(os.Stderr, "added entry to %s (password stored as ${%s})\nrun webdav-sync to start syncing\n", cfg, name)
 	return nil
 }
 
@@ -592,6 +809,7 @@ func main() {
 	cfg := flag.String("config", configFile(), "path to the JSON config array")
 	dryRun := flag.Bool("dry-run", false, "print actions without writing files")
 	setup := flag.Bool("setup", false, "interactively store passwords for all placeholders")
+	add := flag.Bool("add", false, "interactively add one sync entry to the config file")
 	force := flag.Bool("force", false, "with --setup: overwrite existing password files")
 	showVersion := flag.Bool("version", false, "print version and commit, then exit")
 	installTaskFlag := flag.Bool("install-task", false, "install a daily scheduled task")
@@ -640,6 +858,13 @@ func main() {
 	if *setup {
 		if err := runSetup(*force); err != nil {
 			log.Fatalf("password setup failed: %v", err)
+		}
+		return
+	}
+
+	if *add {
+		if err := runAdd(*cfg); err != nil {
+			log.Fatalf("add entry failed: %v", err)
 		}
 		return
 	}

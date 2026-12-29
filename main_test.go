@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"log"
 	"net/http/httptest"
@@ -210,5 +212,220 @@ func TestOpenLogFile(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "hello-log") {
 		t.Errorf("log file = %q", data)
+	}
+}
+
+// stubInteractive replaces terminal input and secret storage with in-memory
+// fakes, returning the map of stored passwords.
+func stubInteractive(t *testing.T, input, password string) map[string]string {
+	t.Helper()
+	oldReader, oldTerminal, oldPassword := stdinReader, isTerminal, readPassword
+	oldRead, oldLoad, oldStore, oldExists := secretRead, secretLoad, secretStore, secretExists
+	stored := map[string]string{}
+	stdinReader = bufio.NewReader(strings.NewReader(input))
+	isTerminal = func() bool { return true }
+	readPassword = func(string) (string, error) { return password, nil }
+	secretRead = func(_ string, name string) (string, error) {
+		v, ok := stored[name]
+		if !ok {
+			return "", os.ErrNotExist
+		}
+		return v, nil
+	}
+	secretLoad = func(_ string, name string) ([]byte, error) {
+		v, ok := stored[name]
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		return []byte(v), nil
+	}
+	secretStore = func(_ string, name string, plain []byte) error {
+		stored[name] = string(plain)
+		return nil
+	}
+	secretExists = func(_ string, name string) (bool, error) {
+		_, ok := stored[name]
+		return ok, nil
+	}
+	t.Cleanup(func() {
+		stdinReader, isTerminal, readPassword = oldReader, oldTerminal, oldPassword
+		secretRead, secretLoad, secretStore, secretExists = oldRead, oldLoad, oldStore, oldExists
+	})
+	return stored
+}
+
+func TestParseExcludes(t *testing.T) {
+	if got := parseExcludes(" .git, *.tmp , , build "); len(got) != 3 || got[0] != ".git" || got[1] != "*.tmp" || got[2] != "build" {
+		t.Errorf("parseExcludes = %v", got)
+	}
+	if got := parseExcludes(""); got != nil {
+		t.Errorf("parseExcludes(empty) = %v, want nil", got)
+	}
+}
+
+func TestDefaultRemoteDir(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{filepath.Join(t.TempDir(), "notes"), "notes"},
+		{string(filepath.Separator), ""},
+	}
+	for _, tt := range tests {
+		if got := defaultRemoteDir(tt.in); got != tt.want {
+			t.Errorf("defaultRemoteDir(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestNextPasswordName(t *testing.T) {
+	used := map[string]bool{"WEBDAV_PASSWORD": true, "WEBDAV_PASSWORD_2": true}
+	if got := nextPasswordName(used); got != "WEBDAV_PASSWORD_3" {
+		t.Errorf("nextPasswordName = %q, want WEBDAV_PASSWORD_3", got)
+	}
+	if got := nextPasswordName(nil); got != "WEBDAV_PASSWORD" {
+		t.Errorf("nextPasswordName(nil) = %q, want WEBDAV_PASSWORD", got)
+	}
+}
+
+func TestRunAddCreatesConfig(t *testing.T) {
+	local := filepath.Join(t.TempDir(), "notes")
+	cfg := filepath.Join(t.TempDir(), "sub", "config.json")
+	input := "https://dav.example.com\nalice\n" + local + "\n\n.git, *.tmp\n\n"
+	stored := stubInteractive(t, input, "s3cr3t")
+
+	if err := runAdd(cfg); err != nil {
+		t.Fatalf("runAdd: %v", err)
+	}
+	data, err := os.ReadFile(cfg)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	var entries []entry
+	if err := json.Unmarshal(data, &entries); err != nil {
+		t.Fatalf("invalid config JSON: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("want 1 entry, got %d", len(entries))
+	}
+	e := entries[0]
+	if e.URL != "https://dav.example.com" || e.Account != "alice" || e.LocalDir != local ||
+		e.RemoteDir != "notes" || e.Password != "${WEBDAV_PASSWORD}" {
+		t.Errorf("unexpected entry: %+v", e)
+	}
+	if len(e.Excludes) != 2 || e.Excludes[0] != ".git" || e.Excludes[1] != "*.tmp" {
+		t.Errorf("excludes = %v", e.Excludes)
+	}
+	if stored["WEBDAV_PASSWORD"] != "s3cr3t" {
+		t.Errorf("stored password = %q, want s3cr3t", stored["WEBDAV_PASSWORD"])
+	}
+	if !strings.HasSuffix(string(data), "\n") {
+		t.Error("config does not end with a newline")
+	}
+	ref := filepath.Join(t.TempDir(), "ref.json")
+	if err := os.WriteFile(ref, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refInfo, err := os.Stat(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != refInfo.Mode().Perm() {
+		t.Errorf("config permissions = %o, want %o", info.Mode().Perm(), refInfo.Mode().Perm())
+	}
+}
+
+func TestRunAddAppendsAndRejectsDuplicateName(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "config.json")
+	initial := []entry{{URL: "https://old.example.com", Account: "bob", Password: "${WEBDAV_PASSWORD}", LocalDir: "old"}}
+	data, err := json.Marshal(initial, jsontext.WithIndent("  "))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	input := "https://new.example.com\ncarol\nnewdir\n\n\nWEBDAV_PASSWORD\nCUSTOM_PASS\n"
+	stored := stubInteractive(t, input, "pw2")
+	stored["WEBDAV_PASSWORD"] = "pw1"
+
+	if err := runAdd(cfg); err != nil {
+		t.Fatalf("runAdd: %v", err)
+	}
+	got, err := loadConfig(cfg)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if len(got) != 2 || got[0].Password != "${WEBDAV_PASSWORD}" || got[1].Password != "${CUSTOM_PASS}" {
+		t.Fatalf("unexpected entries: %+v", got)
+	}
+	if got[1].Excludes != nil || got[1].RemoteDir != "newdir" {
+		t.Errorf("unexpected second entry: %+v", got[1])
+	}
+	if stored["CUSTOM_PASS"] != "pw2" || stored["WEBDAV_PASSWORD"] != "pw1" {
+		t.Errorf("stored passwords changed unexpectedly: %v", stored)
+	}
+}
+
+func TestRunAddAutoPasswordName(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "config.json")
+	initial := []entry{{URL: "https://old.example.com", Account: "bob", Password: "${WEBDAV_PASSWORD}", LocalDir: "old"}}
+	data, err := json.Marshal(initial, jsontext.WithIndent("  "))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	input := "https://new.example.com\ncarol\nnewdir\n\n\n\n"
+	stored := stubInteractive(t, input, "pw2")
+
+	if err := runAdd(cfg); err != nil {
+		t.Fatalf("runAdd: %v", err)
+	}
+	got, err := loadConfig(cfg)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if len(got) != 2 || got[1].Password != "${WEBDAV_PASSWORD_2}" {
+		t.Fatalf("unexpected entries: %+v", got)
+	}
+	if stored["WEBDAV_PASSWORD_2"] != "pw2" {
+		t.Errorf("stored password = %q, want pw2", stored["WEBDAV_PASSWORD_2"])
+	}
+}
+
+func TestRunAddRequiresTerminal(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "config.json")
+	oldTerminal := isTerminal
+	isTerminal = func() bool { return false }
+	t.Cleanup(func() { isTerminal = oldTerminal })
+	if err := runAdd(cfg); err == nil {
+		t.Fatal("runAdd succeeded without a terminal")
+	}
+	if _, err := os.Stat(cfg); !os.IsNotExist(err) {
+		t.Errorf("config was created without a terminal: %v", err)
+	}
+}
+
+func TestRunAddSecretFailureKeepsConfig(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "config.json")
+	original := "[]\n"
+	if err := os.WriteFile(cfg, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stubInteractive(t, "https://dav.example.com\nalice\nnotes\n\n\n\n", "pw")
+	secretStore = func(string, string, []byte) error { return os.ErrPermission }
+
+	if err := runAdd(cfg); err == nil {
+		t.Fatal("runAdd succeeded despite secret store failure")
+	}
+	data, err := os.ReadFile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != original {
+		t.Errorf("config changed despite secret store failure: %q", data)
 	}
 }
